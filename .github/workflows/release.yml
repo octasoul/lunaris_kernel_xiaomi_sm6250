@@ -1,0 +1,300 @@
+name: Build and Release Lunaris Nexus Kernel
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (defaults to v<kernelversion>-Nexus-lunaris)'
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: 'Publish as a GitHub prerelease'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison cpio flex kmod libelf-dev libssl-dev \
+            lz4 xz-utils zstd zip zlib1g-dev \
+            make openssl perl python3 python-is-python3 rsync ca-certificates curl
+          gh --version
+
+      - name: Download AOSP clang-r547379 toolchain
+        run: |
+          CLANG_DIR="${RUNNER_TEMP}/aosp_clang"
+          rm -rf "${CLANG_DIR}"
+          mkdir -p "${CLANG_DIR}"
+          curl -fL --retry 3 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" \
+            | tar -xz -C "${CLANG_DIR}"
+          "${CLANG_DIR}/bin/clang" --version
+
+      - name: Build Full-LTO Image, Image.gz, DTB, and DTBO
+        run: |
+          export PATH="${RUNNER_TEMP}/aosp_clang/bin:${PATH}"
+          KBUILD_DIR="${RUNNER_TEMP}/kbuild"
+          rm -rf "${KBUILD_DIR}"
+
+          make O="${KBUILD_DIR}" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" vendor/xiaomi/miatoll_defconfig
+          if grep -q '=m$' "${KBUILD_DIR}/.config"; then
+            echo "Unexpected module (=m) entries found in .config:"
+            grep '=m$' "${KBUILD_DIR}/.config"
+            exit 1
+          fi
+
+          make O="${KBUILD_DIR}" ARCH=arm64 LLVM=1 LLVM_IAS=1 -j"$(nproc)" Image Image.gz dtbs dtbo.img
+
+          KVER=$(make -s kernelversion)
+          KREL=$(cat "${KBUILD_DIR}/include/config/kernel.release")
+          SHORT_SHA=$(git rev-parse --short=12 HEAD)
+
+          test -s "${KBUILD_DIR}/arch/arm64/boot/Image"
+          test -s "${KBUILD_DIR}/arch/arm64/boot/Image.gz"
+          test -s "${KBUILD_DIR}/arch/arm64/boot/dtbo.img"
+          test -s "${KBUILD_DIR}/arch/arm64/boot/dts/qcom/cust-atoll-ab.dtb"
+
+          echo "KVER=${KVER}" >> "${GITHUB_ENV}"
+          echo "KREL=${KREL}" >> "${GITHUB_ENV}"
+          echo "SHORT_SHA=${SHORT_SHA}" >> "${GITHUB_ENV}"
+
+      - name: Package AnyKernel3 flashable zip and release assets
+        run: |
+          KBUILD_DIR="${RUNNER_TEMP}/kbuild"
+          AK3_DIR="${RUNNER_TEMP}/ak3"
+          REL_DIR="${RUNNER_TEMP}/release"
+          rm -rf "${AK3_DIR}" "${REL_DIR}"
+          mkdir -p "${REL_DIR}"
+
+          git clone --depth=1 https://github.com/octasoul/AnyKernel3.git "${AK3_DIR}"
+          cat > "${AK3_DIR}/anykernel.sh" <<'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          ### AnyKernel setup
+          properties() { '
+          kernel.string=Lunaris Nexus 4.14.357 for miatoll by octasoul
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=miatoll
+          device.name2=curtana
+          device.name3=excalibur
+          device.name4=gram
+          device.name5=joyeuse
+          supported.versions=14-17
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          block=/dev/block/bootdevice/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+
+          flash_boot;
+          flash_dtbo;
+          EOF
+
+          cp "${KBUILD_DIR}/arch/arm64/boot/Image.gz" "${AK3_DIR}/Image.gz"
+          cp "${KBUILD_DIR}/arch/arm64/boot/dts/qcom/cust-atoll-ab.dtb" "${AK3_DIR}/dtb"
+          cp "${KBUILD_DIR}/arch/arm64/boot/dtbo.img" "${AK3_DIR}/dtbo.img"
+
+          cp "${KBUILD_DIR}/arch/arm64/boot/Image.gz" "${REL_DIR}/Image-${KVER}-Nexus-miatoll.gz"
+          cp "${KBUILD_DIR}/arch/arm64/boot/dts/qcom/cust-atoll-ab.dtb" "${REL_DIR}/cust-atoll-ab-${KVER}.dtb"
+          cp "${KBUILD_DIR}/arch/arm64/boot/dtbo.img" "${REL_DIR}/dtbo-${KVER}-Nexus-miatoll.img"
+
+          AK3_ZIP="${REL_DIR}/Lunaris-Nexus-${KVER}-miatoll-g${SHORT_SHA}-AnyKernel3.zip"
+          python3 - "${AK3_DIR}" "${AK3_ZIP}" <<'PY'
+          import os, sys, zipfile
+          root, out = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:
+              for dirpath, dirnames, filenames in os.walk(root):
+                  dirnames[:] = sorted(d for d in dirnames if d not in ('.git', '.github'))
+                  for fn in sorted(filenames):
+                      full = os.path.join(dirpath, fn)
+                      rel = os.path.relpath(full, root)
+                      zf.write(full, rel)
+          print('Packaged:', out)
+          PY
+
+          (
+            cd "${REL_DIR}"
+            sha256sum \
+              "Lunaris-Nexus-${KVER}-miatoll-g${SHORT_SHA}-AnyKernel3.zip" \
+              "Image-${KVER}-Nexus-miatoll.gz" \
+              "dtbo-${KVER}-Nexus-miatoll.img" \
+              "cust-atoll-ab-${KVER}.dtb" > SHA256SUMS
+          )
+          ls -lh "${REL_DIR}"
+          cat "${REL_DIR}/SHA256SUMS"
+
+      - name: Generate changelogs and release notes
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          KBUILD_DIR="${RUNNER_TEMP}/kbuild"
+          REL_DIR="${RUNNER_TEMP}/release"
+          NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG_NAME="${INPUT_TAG}"
+          else
+            TAG_NAME="v${KVER}-Nexus-lunaris"
+          fi
+          echo "TAG_NAME=${TAG_NAME}" >> "${GITHUB_ENV}"
+
+          COMPILER=$(sed -n 's/^#define LINUX_COMPILER[[:space:]]*"\(.*\)"/\1/p' "${KBUILD_DIR}/include/generated/compile.h")
+          BASE_NEXUS="d3d6fe9d4332"
+          TOTAL_COMMITS=$(git rev-list --count "${BASE_NEXUS}..HEAD")
+          KEY_COMMITS=$(git log --reverse --format='- `%h` %s' "${BASE_NEXUS}..HEAD" \
+            | grep -vE '^- `[^`]+` (UPSTREAM:|BACKPORT:|FROMGIT:|FROMLIST:|ANDROID:|kconfig:|kbuild:)' || true)
+          CHECKSUMS=$(cat "${REL_DIR}/SHA256SUMS")
+
+          python3 - "${NOTES_FILE}" "${TAG_NAME}" "${KVER}" "${KREL}" "${SHORT_SHA}" "${COMPILER}" "${TOTAL_COMMITS}" "${KEY_COMMITS}" "${CHECKSUMS}" <<'PY'
+          import pathlib, re, sys, textwrap
+
+          notes_path, tag_name, kver, krel, short_sha, compiler, total_commits, key_commits, checksums = sys.argv[1:]
+          changelog_text = pathlib.Path("CHANGELOG.md").read_text()
+          m = re.search(r"### Changelog \(`nexus` -> `16\.2`\)\n(.*?)(?=\n### Flashing Notes|\Z)", changelog_text, re.S)
+          changelog_section = m.group(1).strip() if m else changelog_text.strip()
+          changelog_section = changelog_section.replace("#### ", "### ")
+          key_list = [l for l in key_commits.splitlines() if l.strip()]
+          backport_count = max(0, int(total_commits) - len(key_list))
+
+          template = textwrap.dedent("""\
+          # Xiaomi `miatoll` Lunaris Nexus Kernel `__KVER__` (`__TAG_NAME__`)
+
+          **Lunaris AOSP (`16.2`)** kernel build for the Xiaomi **`miatoll`** family (`curtana`, `excalibur`, `gram`, `joyeuse`), built on Linux `__KVER__` (`-Nexus`) with **Full LTO**, **Clang CFI**, **Shadow Call Stack**, **MLGO**, **KFENCE**, **MGLRU**, **ZRAM Writeback**, and Android 16 QPR2 compatibility updates.
+
+          > [!NOTE]
+          > Automated Full-LTO LLVM build (`Image.gz`, `cust-atoll-ab.dtb`, `dtbo.img`, and AnyKernel3 flashable zip). Build-verified in CI; not hardware boot-tested in CI.
+
+          ## Build Metadata
+
+          | Field | Value |
+          | :--- | :--- |
+          | **Kernel Release (`UTS_RELEASE`)** | `__KREL__` |
+          | **Branch / Commit** | `16.2` @ `__SHORT_SHA__` (`__TOTAL_COMMITS__` commits above `nexus` `d3d6fe9d4332`) |
+          | **Defconfig** | `vendor/xiaomi/miatoll_defconfig` |
+          | **LTO / Hardening** | Full LTO (`CONFIG_LTO_CLANG=y`), `CFI_CLANG`, `SHADOW_CALL_STACK`, `SW_TTBR0_PAN`, `KFENCE` |
+          | **Compiler** | `__COMPILER__` (`LLVM=1 LLVM_IAS=1`) |
+
+          ## Supported Variants (`miatoll`)
+
+          | Variant | Marketing Name | `qcom,board-id` | Packaged DTBO Overlay |
+          | :--- | :--- | :--- | :--- |
+          | `curtana` | Redmi Note 9S / 9 Pro (India) | `<0x20022 1>` | `curtana-atoll-ab-idp-overlay.dtbo` |
+          | `excalibur` | Redmi Note 9 Pro Max | `<0x40022 1>` | `excalibur-atoll-ab-idp-overlay.dtbo` |
+          | `gram` | POCO M2 Pro | `<0x60022 1>` | `gram-atoll-ab-idp-overlay.dtbo` |
+          | `joyeuse` | Redmi Note 9 Pro (Global) | `<0x50022 1>` | `joyeuse-atoll-ab-idp-overlay.dtbo` |
+
+          ## Changelog (`nexus` -> `16.2`)
+
+          __CHANGELOG__
+
+          ## Device, Config, CI & Fix Commits (`d3d6fe9d4332..HEAD`)
+
+          *(Plus __BACKPORT_COUNT__ upstream/backport eBPF, KFENCE, memcg, Kbuild, and Kconfig commits.)*
+
+          __KEY_COMMITS__
+
+          ## Flashing Notes
+
+          - Flash **`Lunaris-Nexus-__KVER__-miatoll-g__SHORT_SHA__-AnyKernel3.zip`** in recovery (OrangeFox/TWRP) or KernelSU/Magisk AnyKernel3 flasher.
+          - Installs compressed `Image.gz`, `cust-atoll-ab.dtb` (`dtb`), and `dtbo.img` (`do.modules=0`, all drivers built-in).
+
+          ## SHA256 Checksums (`SHA256SUMS`)
+
+          ```text
+          __CHECKSUMS__
+          ```
+          """)
+
+          content = (
+              template
+              .replace("__TAG_NAME__", tag_name)
+              .replace("__KVER__", kver)
+              .replace("__KREL__", krel)
+              .replace("__SHORT_SHA__", short_sha)
+              .replace("__TOTAL_COMMITS__", total_commits)
+              .replace("__BACKPORT_COUNT__", str(backport_count))
+              .replace("__COMPILER__", compiler)
+              .replace("__CHANGELOG__", changelog_section)
+              .replace("__KEY_COMMITS__", key_commits)
+              .replace("__CHECKSUMS__", checksums)
+          )
+          pathlib.Path(notes_path).write_text(content)
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          REL_DIR="${RUNNER_TEMP}/release"
+          NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
+          TITLE="Lunaris Nexus ${KVER} for miatoll"
+
+          PRE_FLAG=""
+          if [ "${PRERELEASE}" = "true" ]; then
+            PRE_FLAG="--prerelease"
+          fi
+
+          if gh release view "${TAG_NAME}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" \
+              "${REL_DIR}/Lunaris-Nexus-${KVER}-miatoll-g${SHORT_SHA}-AnyKernel3.zip" \
+              "${REL_DIR}/Image-${KVER}-Nexus-miatoll.gz" \
+              "${REL_DIR}/dtbo-${KVER}-Nexus-miatoll.img" \
+              "${REL_DIR}/cust-atoll-ab-${KVER}.dtb" \
+              "${REL_DIR}/SHA256SUMS" \
+              -R "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${TAG_NAME}" \
+              -R "${GITHUB_REPOSITORY}" \
+              --title "${TITLE}" \
+              --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${TAG_NAME}" \
+              "${REL_DIR}/Lunaris-Nexus-${KVER}-miatoll-g${SHORT_SHA}-AnyKernel3.zip" \
+              "${REL_DIR}/Image-${KVER}-Nexus-miatoll.gz" \
+              "${REL_DIR}/dtbo-${KVER}-Nexus-miatoll.img" \
+              "${REL_DIR}/cust-atoll-ab-${KVER}.dtb" \
+              "${REL_DIR}/SHA256SUMS" \
+              -R "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${TITLE}" \
+              --notes-file "${NOTES_FILE}" \
+              ${PRE_FLAG}
+          fi
